@@ -321,7 +321,7 @@ func downloadYouTubeTrack(
 	var errs []string
 
 	for _, p := range GetOrderedPlatforms() {
-		if p.Name() != PlatformShrutiApi && p.Name() != PlatformYtDlp {
+		if p.Name() != PlatformShrutiApi && p.Name() != PlatformYtDlp && p.Name() != PlatformJioSaavn {
 			continue
 		}
 		if !p.CanDownload(track.Source) {
