@@ -26,6 +26,7 @@ import (
 
 const (
 	jioAPI                              = "https://www.jiosaavn.com/api.php"
+	saavnDevAPI                         = "https://saavn.dev/api"
 	PlatformJioSaavn state.PlatformName = "JioSaavn"
 )
 
@@ -57,11 +58,39 @@ func (p *JioSaavnPlatform) Download(ctx context.Context, track *state.Track, _ *
 	if len(queries) == 0 {
 		return "", errors.New("empty JioSaavn search query")
 	}
+	// Try the maintained Saavn.dev API first. Its search response commonly
+	// includes ready-to-use download URLs, avoiding the legacy encrypted URL flow.
+	for _, q := range queries {
+		items, err := p.searchSaavnDev(ctx, q)
+		if err != nil {
+			gologging.DebugF("[JioSaavn] Saavn.dev search failed for %q: %v", q, err)
+			continue
+		}
+		for _, item := range items {
+			if !jioDurationMatches(track.Duration, item) {
+				gologging.DebugF("[JioSaavn] Saavn.dev skipped duration mismatch for %q", strAt(item, "name"))
+				continue
+			}
+			stream, err := p.saavnDevDownloadURL(ctx, item)
+			if err != nil || stream == "" {
+				gologging.DebugF("[JioSaavn] Saavn.dev URL resolve failed for %q: %v", strAt(item, "name"), err)
+				continue
+			}
+			path, err := p.downloadConvert(ctx, stream, track)
+			if err == nil {
+				gologging.InfoF("[JioSaavn] downloaded %q through Saavn.dev", track.Title)
+				return path, nil
+			}
+			gologging.DebugF("[JioSaavn] Saavn.dev audio download failed: %v", err)
+		}
+	}
+
+	// Fall back to JioSaavn's legacy public API if Saavn.dev has no playable result.
 	seen := map[string]bool{}
 	for _, q := range queries {
 		items, err := p.search(ctx, q)
 		if err != nil {
-			gologging.DebugF("[JioSaavn] search failed for %q: %v", q, err)
+			gologging.DebugF("[JioSaavn] legacy search failed for %q: %v", q, err)
 			continue
 		}
 		for _, item := range items {
@@ -72,6 +101,7 @@ func (p *JioSaavnPlatform) Download(ctx context.Context, track *state.Track, _ *
 			seen[id] = true
 			details, err := p.details(ctx, item)
 			if err != nil || details == nil {
+				gologging.DebugF("[JioSaavn] legacy details failed for %q: %v", id, err)
 				continue
 			}
 			more, _ := details["more_info"].(map[string]any)
@@ -79,14 +109,8 @@ func (p *JioSaavnPlatform) Download(ctx context.Context, track *state.Track, _ *
 			if dur == 0 {
 				dur = intValue(details["duration"])
 			}
-			if track.Duration > 0 && dur > 0 {
-				delta := track.Duration - dur
-				if delta < 0 {
-					delta = -delta
-				}
-				if delta > 20 && float64(delta) > float64(track.Duration)*0.20 {
-					continue
-				}
+			if !jioDurationsClose(track.Duration, dur) {
+				continue
 			}
 			encrypted := strAt(more, "encrypted_media_url")
 			if encrypted == "" {
@@ -97,16 +121,18 @@ func (p *JioSaavnPlatform) Download(ctx context.Context, track *state.Track, _ *
 			}
 			stream, err := p.authURL(ctx, encrypted)
 			if err != nil || stream == "" {
+				gologging.DebugF("[JioSaavn] legacy auth URL failed for %q: %v", id, err)
 				continue
 			}
 			path, err := p.downloadConvert(ctx, stream, track)
 			if err == nil {
-				gologging.InfoF("[JioSaavn] fallback audio downloaded for %q", track.Title)
+				gologging.InfoF("[JioSaavn] downloaded %q through legacy API", track.Title)
 				return path, nil
 			}
+			gologging.DebugF("[JioSaavn] legacy audio download failed: %v", err)
 		}
 	}
-	return "", errors.New("no playable JioSaavn match found")
+	return "", errors.New("no playable JioSaavn match found (check JioSaavn API availability and Render logs)")
 }
 
 func jioQueries(title string) []string {
@@ -159,6 +185,128 @@ func (p *JioSaavnPlatform) api(ctx context.Context, method string, params url.Va
 	}
 	return json.NewDecoder(resp.Body).Decode(dst)
 }
+
+// searchSaavnDev queries a maintained public JioSaavn API. The response
+// shape is {success:true,data:{results:[...]}}; tolerate a few API variants.
+func (p *JioSaavnPlatform) searchSaavnDev(ctx context.Context, q string) ([]map[string]any, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, saavnDevAPI+"/search/songs?query="+url.QueryEscape(q), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; MusicBot/1.0)")
+	req.Header.Set("Accept", "application/json")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Saavn.dev HTTP %d", resp.StatusCode)
+	}
+	var root map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&root); err != nil {
+		return nil, err
+	}
+	data, _ := root["data"].(map[string]any)
+	values, _ := data["results"].([]any)
+	if len(values) == 0 {
+		values, _ = root["results"].([]any)
+	}
+	out := make([]map[string]any, 0, len(values))
+	for _, value := range values {
+		if item, ok := value.(map[string]any); ok {
+			out = append(out, item)
+		}
+	}
+	return out, nil
+}
+
+func (p *JioSaavnPlatform) saavnDevDownloadURL(ctx context.Context, item map[string]any) (string, error) {
+	if stream := bestSaavnDevURL(item); stream != "" {
+		return stream, nil
+	}
+	id := strAt(item, "id")
+	if id == "" {
+		return "", errors.New("search result has no song id or download URL")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, saavnDevAPI+"/songs/"+url.PathEscape(id), nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; MusicBot/1.0)")
+	req.Header.Set("Accept", "application/json")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("Saavn.dev song details HTTP %d", resp.StatusCode)
+	}
+	var root map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&root); err != nil {
+		return "", err
+	}
+	data, _ := root["data"].(map[string]any)
+	if data != nil {
+		if songs, ok := data["songs"].([]any); ok && len(songs) > 0 {
+			if song, ok := songs[0].(map[string]any); ok {
+				if stream := bestSaavnDevURL(song); stream != "" {
+					return stream, nil
+				}
+			}
+		}
+		if stream := bestSaavnDevURL(data); stream != "" {
+			return stream, nil
+		}
+	}
+	return "", errors.New("Saavn.dev response contains no download URL")
+}
+
+func bestSaavnDevURL(item map[string]any) string {
+	for _, key := range []string{"downloadUrl", "download_url", "downloadUrls"} {
+		switch value := item[key].(type) {
+		case string:
+			if strings.HasPrefix(value, "http") {
+				return value
+			}
+		case []any:
+			best := ""
+			for _, entry := range value {
+				if m, ok := entry.(map[string]any); ok {
+					candidate := strAt(m, "url")
+					if strings.HasPrefix(candidate, "http") {
+						best = candidate
+					}
+				}
+			}
+			if best != "" {
+				return best
+			}
+		}
+	}
+	return ""
+}
+
+func jioDurationMatches(expected int, item map[string]any) bool {
+	duration := intValue(item["duration"])
+	if duration == 0 {
+		duration = intValue(item["durationInSec"])
+	}
+	return jioDurationsClose(expected, duration)
+}
+
+func jioDurationsClose(expected, actual int) bool {
+	if expected <= 0 || actual <= 0 {
+		return true
+	}
+	delta := expected - actual
+	if delta < 0 {
+		delta = -delta
+	}
+	return delta <= 20 || float64(delta) <= float64(expected)*0.20
+}
+
 func (p *JioSaavnPlatform) search(ctx context.Context, q string) ([]map[string]any, error) {
 	v := url.Values{"__call": {"autocomplete.get"}, "type": {"song"}, "limit": {"5"}, "query": {q}, "_format": {"json"}, "_marker": {"0"}, "cc": {"in"}, "includeMetaTags": {"1"}}
 	var d map[string]any
@@ -227,13 +375,19 @@ func (p *JioSaavnPlatform) downloadConvert(ctx context.Context, stream string, t
 		return "", err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0")
-	resp, err := p.client.Do(req)
+	// Music files can take longer than the short API lookup timeout.
+	streamClient := &http.Client{Timeout: 2 * time.Minute}
+	resp, err := streamClient.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("stream HTTP %d", resp.StatusCode)
+	}
+	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(contentType, "text/html") || strings.Contains(contentType, "application/json") {
+		return "", fmt.Errorf("stream returned non-audio content type %q", contentType)
 	}
 	f, err := os.Create(tmp)
 	if err != nil {
