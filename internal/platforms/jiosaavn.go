@@ -66,10 +66,12 @@ func (p *JioSaavnPlatform) Download(ctx context.Context, track *state.Track, _ *
 			gologging.DebugF("[JioSaavn] Saavn.dev search failed for %q: %v", q, err)
 			continue
 		}
+		// Do not reject a candidate solely because duration metadata differs:
+		// YouTube/JioSaavn versions often have different intros or edits.
+		// A playable URL is more useful than a strict duration match.
 		for _, item := range items {
 			if !jioDurationMatches(track.Duration, item) {
-				gologging.DebugF("[JioSaavn] Saavn.dev skipped duration mismatch for %q", strAt(item, "name"))
-				continue
+				gologging.DebugF("[JioSaavn] trying duration-mismatched candidate %q", strAt(item, "name"))
 			}
 			stream, err := p.saavnDevDownloadURL(ctx, item)
 			if err != nil || stream == "" {
@@ -110,7 +112,7 @@ func (p *JioSaavnPlatform) Download(ctx context.Context, track *state.Track, _ *
 				dur = intValue(details["duration"])
 			}
 			if !jioDurationsClose(track.Duration, dur) {
-				continue
+				gologging.DebugF("[JioSaavn] trying legacy candidate despite duration mismatch: %s", id)
 			}
 			encrypted := strAt(more, "encrypted_media_url")
 			if encrypted == "" {
@@ -208,9 +210,18 @@ func (p *JioSaavnPlatform) searchSaavnDev(ctx context.Context, q string) ([]map[
 		return nil, err
 	}
 	data, _ := root["data"].(map[string]any)
-	values, _ := data["results"].([]any)
+	var values []any
+	if data != nil {
+		values, _ = data["results"].([]any)
+		if len(values) == 0 {
+			values, _ = data["songs"].([]any)
+		}
+	}
 	if len(values) == 0 {
 		values, _ = root["results"].([]any)
+	}
+	if len(values) == 0 {
+		values, _ = root["songs"].([]any)
 	}
 	out := make([]map[string]any, 0, len(values))
 	for _, value := range values {
@@ -264,10 +275,12 @@ func (p *JioSaavnPlatform) saavnDevDownloadURL(ctx context.Context, item map[str
 }
 
 func bestSaavnDevURL(item map[string]any) string {
-	for _, key := range []string{"downloadUrl", "download_url", "downloadUrls"} {
+	// API versions have returned both downloadUrl and download_url, as
+	// strings, arrays of {quality,url}, or nested under data/song.
+	for _, key := range []string{"downloadUrl", "download_url", "downloadUrls", "download_urls"} {
 		switch value := item[key].(type) {
 		case string:
-			if strings.HasPrefix(value, "http") {
+			if strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://") {
 				return value
 			}
 		case []any:
@@ -275,13 +288,24 @@ func bestSaavnDevURL(item map[string]any) string {
 			for _, entry := range value {
 				if m, ok := entry.(map[string]any); ok {
 					candidate := strAt(m, "url")
-					if strings.HasPrefix(candidate, "http") {
+					if strings.HasPrefix(candidate, "http://") || strings.HasPrefix(candidate, "https://") {
 						best = candidate
 					}
 				}
 			}
 			if best != "" {
 				return best
+			}
+		case map[string]any:
+			if candidate := strAt(value, "url"); strings.HasPrefix(candidate, "http://") || strings.HasPrefix(candidate, "https://") {
+				return candidate
+			}
+		}
+	}
+	for _, key := range []string{"song", "data"} {
+		if nested, ok := item[key].(map[string]any); ok {
+			if candidate := bestSaavnDevURL(nested); candidate != "" {
+				return candidate
 			}
 		}
 	}
